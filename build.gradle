@@ -1,9 +1,17 @@
 plugins {
     id 'java'
+    // Только для бенчмарков (src/jmh); в runtime-артефакт клиента зависимостей не попадает.
+    id 'me.champeau.jmh' version '0.7.3'
 }
 
 group = 'net.sixik.tracy'
 version = '1.0-SNAPSHOT'
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+}
 
 repositories {
     mavenCentral()
@@ -12,9 +20,26 @@ repositories {
 dependencies {
     testImplementation platform('org.junit:junit-bom:5.10.0')
     testImplementation 'org.junit.jupiter:junit-jupiter'
+    testImplementation 'org.junit.jupiter:junit-jupiter-params'
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 }
 
 test {
     useJUnitPlatform()
+}
+
+// Ручная проверка в GUI Tracy: ./gradlew runManualTest [--args="9000"]
+tasks.register('runManualTest', JavaExec) {
+    group = 'application'
+    description = 'Runs the manual Tracy test app (connect Tracy GUI v0.15.0 to 127.0.0.1:8086).'
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'net.sixik.tracy.demo.ManualTestApp'
+    standardInput = System.in
+}
+
+jmh {
+    jmhVersion = '1.37'
+    profilers = ['gc']
+    // Выборочный запуск: ./gradlew jmh -PjmhInclude=TracyLz4Benchmark
+    if (project.hasProperty('jmhInclude')) includes = [project.property('jmhInclude')]
 }
