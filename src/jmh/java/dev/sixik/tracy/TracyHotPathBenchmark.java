@@ -1,4 +1,4 @@
-package net.sixik.tracy;
+package dev.sixik.tracy;
 
 import org.openjdk.jmh.annotations.*;
 
@@ -17,7 +17,9 @@ import java.util.concurrent.TimeUnit;
 @OutputTimeUnit(TimeUnit.NANOSECONDS)
 @Warmup(iterations = 5, time = 1)
 @Measurement(iterations = 5, time = 1)
-@Fork(2)
+// Large ring: a full 512 KiB ring would make the producer wait whenever the OS deschedules the drainer for a few ms,
+// and JMH would measure that wait (see Tracy.stallCount()) instead of the cost of writing an event.
+@Fork(value = 2, jvmArgsAppend = "-Dtracy.ringSlots=4194304")
 @State(Scope.Benchmark)
 public class TracyHotPathBenchmark {
 
@@ -29,6 +31,14 @@ public class TracyHotPathBenchmark {
     private static final int GPU_BOUND = Tracy.gpuContext("bench GL", Tracy.GPU_OPENGL, 0L, 1.0f, true);
     /** Общий GPU-контекст: query выдаются атомарным getAndAdd. */
     private static final int GPU_SHARED = Tracy.gpuContext("bench Vk", Tracy.GPU_VULKAN, 0L, 1.0f, false);
+    /** Pre-registered message for {@link Tracy#messageLiteral}. */
+    private static final int MSG = Tracy.registerMessage("bench literal message");
+    /** Discontinuous frame set. */
+    private static final int FRAME = Tracy.registerFrame("bench frames");
+    /** 22-char ASCII message, a typical short log line. */
+    private static final String TEXT = "entity 1234 spawned ok";
+    /** Reused builder: the formatted-message pattern from the docs. */
+    private final StringBuilder sb = new StringBuilder(64);
 
     private Thread drainer;
     private volatile boolean stop;
@@ -61,6 +71,8 @@ public class TracyHotPathBenchmark {
     public void tearDown() throws InterruptedException {
         stop = true;
         drainer.join();
+        // Non-zero means some iterations measured waiting for the drainer, not the cost of writing an event.
+        System.out.printf("%n[tracy] ring stalls: %d (%.3f ms)%n", Tracy.stallCount(), Tracy.stallNanos() / 1e6);
         Tracy.connection = 0;
         LegacyHotPath.connection = 0;
     }
@@ -119,6 +131,47 @@ public class TracyHotPathBenchmark {
         Tracy.gpuTime(GPU_SHARED, qb, value);
         Tracy.gpuTime(GPU_SHARED, qe, value + 1);
         return qe;
+    }
+
+    /** Text message: UTF-8 copy of a 22-char string into the ring (5 longs). */
+    @Benchmark
+    public int message_text() {
+        Tracy.message(TEXT);
+        return MSG;
+    }
+
+    /** Formatted message: StringBuilder reuse + append(long) + copy, still allocation-free. */
+    @Benchmark
+    public int message_formatted() {
+        sb.setLength(0);
+        sb.append("frame ").append(value).append(" done");
+        Tracy.message(sb);
+        return sb.length();
+    }
+
+    /** Pre-registered message: fixed 3-long record, no text copy. */
+    @Benchmark
+    public int message_literal() {
+        Tracy.messageLiteral(MSG);
+        return MSG;
+    }
+
+    /** Zone with text and value: begin + zoneText + zoneValue + end. */
+    @Benchmark
+    public int zone_withTextAndValue() {
+        Tracy.zoneBegin(LOC);
+        Tracy.zoneText(TEXT);
+        Tracy.zoneValue(value);
+        Tracy.zoneEnd();
+        return LOC;
+    }
+
+    /** Discontinuous frame: frameMarkStart + frameMarkEnd. */
+    @Benchmark
+    public int frame_startEnd() {
+        Tracy.frameMarkStart(FRAME);
+        Tracy.frameMarkEnd(FRAME);
+        return FRAME;
     }
 
     /** Нижняя граница: пара zone-событий не может стоить меньше двух вызовов System.nanoTime(). */

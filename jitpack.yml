@@ -1,0 +1,9 @@
+# JitPack build: https://jitpack.io/#DeusSixik/Tracy-Java
+# JitPack exports GROUP / ARTIFACT / VERSION, which build.gradle uses for the published coordinates
+# (com.github.DeusSixik:Tracy-Java:<tag>). Tests run in GitHub Actions before a tag is released.
+jdk:
+  - openjdk21
+before_install:
+  - chmod +x gradlew
+install:
+  - ./gradlew clean publishToMavenLocal -x test --no-daemon

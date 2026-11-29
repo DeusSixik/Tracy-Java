@@ -1,4 +1,4 @@
-package net.sixik.tracy;
+package dev.sixik.tracy;
 
 /**
  * Demo that simulates a ~60 FPS game loop with nested zones and plots.

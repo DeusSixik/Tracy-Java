@@ -1,4 +1,4 @@
-package net.sixik.tracy.demo;
+package dev.sixik.tracy.demo;
 
 import dev.sixik.tracy.Tracy;
 
@@ -52,6 +52,15 @@ public final class ManualTestApp {
      * Counter of completed worker tasks.
      */
     private static final AtomicLong JOBS_DONE = new AtomicLong();
+
+    // ---- Messages and frame sets.
+
+    /** Pre-registered message: sent as a 24-byte record without copying the text. */
+    private static final int MSG_LAG = Tracy.registerMessage("Lag spike: render took 25 ms");
+    /** Continuous named frame set, marked once per physics step. */
+    private static final int FRAME_PHYSICS = Tracy.registerFrame("Physics step");
+    /** Discontinuous frame set around each burst batch. */
+    private static final int FRAME_BURST = Tracy.registerFrame("Burst batch");
 
     // ---- GPU simulation. GPU clock runs at 500 MHz (1 tick = 2 ns) with its own epoch, just like real GPUs.
 
@@ -107,6 +116,9 @@ public final class ManualTestApp {
     public static void main(String[] args) throws Exception {
         final int port = args.length > 0 ? Integer.parseInt(args[0]) : 8086;
         Tracy.start(port);
+        Tracy.appInfo("ManualTestApp (Pure-Java Tracy client demo)");
+        Tracy.appInfo("Java " + System.getProperty("java.version") + ", " + System.getProperty("java.vm.name"));
+        Tracy.appInfo("Data port " + port);
         glCtx = Tracy.gpuContext("OpenGL (simulated)", Tracy.GPU_OPENGL, gpuTicks(System.nanoTime()), GPU_PERIOD, true);
         computeCtx = Tracy.gpuContext("Compute queue (simulated)", Tracy.GPU_VULKAN, gpuTicks(System.nanoTime()), GPU_PERIOD, false);
         printChecklist(port);
@@ -129,6 +141,8 @@ public final class ManualTestApp {
         final long t0 = System.nanoTime();
         Tracy.shutdown();
         System.out.printf("[app] shutdown finished in %.1f ms%n", (System.nanoTime() - t0) / 1e6);
+        System.out.printf("[app] ring stalls: %d (%.1f ms total); raise -Dtracy.ringSlots if this grows%n",
+                Tracy.stallCount(), Tracy.stallNanos() / 1e6);
     }
 
     private static void printChecklist(int port) {
@@ -154,6 +168,13 @@ public final class ManualTestApp {
                      every frame, ~0.3 ms after CPU Render (GPU execution delay)
                  [ ] GPU: "Compute queue (simulated)" track — "Compute dispatch" from Worker-1..4,
                      showing originating thread per zone; timestamps arrive from "GPU readback"
+                 [ ] Messages: "Frame N: entities=..." every second, an orange warning
+                     "Lag spike: render took 25 ms" every 5 s; Trace info shows 3 app info lines
+                 [ ] "Render" zones show text "frame N" (ZoneValue); "Job" zones show "job X us"
+                     and jobs over 2 ms are recolored red and renamed "Long job"
+                 [ ] Frame sets: "Physics step" (continuous) and "Burst batch" (discontinuous,
+                     one ~10 ms frame per second) next to the main frame set
+                 [ ] Connect dialog: the client appears in the discovery list (UDP broadcast)
                  [ ] Clicking a zone -> Source location: ManualTestApp.java and line number
                  [ ] Enter in console -> GUI shows clean termination without errors
                  [ ] Relaunch + Ctrl+C -> shutdown hook also ends the session cleanly
@@ -175,6 +196,9 @@ public final class ManualTestApp {
     /**
      * Main ~60 FPS loop: nested zones, frameMark, and three plot value types.
      */
+    /** Reused builder for formatted messages on the main thread. */
+    private static final StringBuilder MESSAGE = new StringBuilder(64);
+
     private static void gameLoop() throws InterruptedException {
         long frame = 0;
         long nextFrame = System.nanoTime();
@@ -189,6 +213,13 @@ public final class ManualTestApp {
             Tracy.plot(PLOT_FRAME_MS, (System.nanoTime() - t0) / 1e6);
             Tracy.plot(PLOT_ENTITIES, 1000 + (frame % 600));
             Tracy.plot(PLOT_SINE, (float) Math.sin(frame * 0.05));
+            if (frame % 60 == 0) {
+                // Formatted message without allocation: the builder is reused, the text is copied into the ring.
+                MESSAGE.setLength(0);
+                MESSAGE.append("Frame ").append(frame).append(": entities=").append(1000 + (frame % 600));
+                Tracy.message(MESSAGE);
+            }
+            if (frame % 300 == 0 && frame > 0) Tracy.messageLiteral(Tracy.SEVERITY_WARNING, MSG_LAG, 0xFF8000);
             Tracy.frameMark();
             frames = ++frame;
 
@@ -204,6 +235,7 @@ public final class ManualTestApp {
         Tracy.zoneBegin(LOC_PHYSICS);
         spin(1_500_000 + (frame % 60) * 20_000);
         Tracy.zoneEnd();
+        Tracy.frameMark(FRAME_PHYSICS);
         Tracy.zoneBegin(LOC_AI);
         spin(700_000);
         Tracy.zoneEnd();
@@ -212,6 +244,7 @@ public final class ManualTestApp {
 
     private static void render(long frame) {
         Tracy.zoneBegin(LOC_RENDER);
+        Tracy.zoneValue(frame);
         // Previous frame's query results are ready — submit them (simulating 1-frame-delayed glGetQueryObjectui64v).
         for (int i = 0; i < glPending; i++) Tracy.gpuTime(glCtx, GL_PENDING_Q[i], GL_PENDING_T[i]);
         glPending = 0;
@@ -321,9 +354,18 @@ public final class ManualTestApp {
      */
     private static void workerLoop() {
         final ThreadLocalRandom rnd = ThreadLocalRandom.current();
+        final StringBuilder text = new StringBuilder(32);
         while (!stop) {
+            final long work = 200_000 + rnd.nextLong(2_800_000);
             Tracy.zoneBegin(LOC_JOB);
-            spin(200_000 + rnd.nextLong(2_800_000));
+            text.setLength(0);
+            text.append("job ").append(work / 1000).append(" us");
+            Tracy.zoneText(text);
+            if (work > 2_000_000) {
+                Tracy.zoneName("Long job");
+                Tracy.zoneColor(0xFF2020);
+            }
+            spin(work);
             Tracy.zoneEnd();
             submitCompute(100_000 + rnd.nextLong(400_000));
             Tracy.plot(PLOT_JOBS, JOBS_DONE.incrementAndGet());
@@ -337,12 +379,14 @@ public final class ManualTestApp {
     private static void burstLoop() {
         long total = 0;
         while (!stop) {
+            Tracy.frameMarkStart(FRAME_BURST);
             Tracy.zoneBegin(LOC_BURST_BATCH);
             for (int i = 0; i < 50_000; i++) {
                 Tracy.zoneBegin(LOC_BURST);
                 Tracy.zoneEnd();
             }
             Tracy.zoneEnd();
+            Tracy.frameMarkEnd(FRAME_BURST);
             total += 50_000;
             Tracy.plot(PLOT_BURST, total);
             sleepMs(1000);

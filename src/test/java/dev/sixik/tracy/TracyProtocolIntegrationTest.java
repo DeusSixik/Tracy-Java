@@ -1,4 +1,4 @@
-package net.sixik.tracy;
+package dev.sixik.tracy;
 
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
@@ -15,7 +15,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 
-import static net.sixik.tracy.TracyProtocol.*;
+import static dev.sixik.tracy.TracyProtocol.*;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
@@ -55,6 +55,11 @@ class TracyProtocolIntegrationTest {
             socket.setSoTimeout(10_000);
             in = new DataInputStream(socket.getInputStream());
             out = socket.getOutputStream();
+        }
+
+        /** Reads wire color bytes {@code b, g, r} as {@code 0xRRGGBB}. */
+        static long bgr(byte[] b, int o) {
+            return (b[o] & 0xFF) | ((b[o + 1] & 0xFF) << 8) | ((b[o + 2] & 0xFF) << 16);
         }
 
         static long le(byte[] b, int o, int n) {
@@ -166,6 +171,49 @@ class TracyProtocolIntegrationTest {
                         events.add(new Ev(type, 0, ptr, 0, new String(h, p + 11, len, StandardCharsets.UTF_8)));
                         p += SZ_STRING_TRANSFER + 2 + len;
                     }
+                    case QT_ZONE_TEXT, QT_ZONE_NAME -> {
+                        // str = text from the preceding SingleStringData
+                        assertNotNull(singleString, "ZoneText/ZoneName must be preceded by SingleStringData");
+                        events.add(new Ev(type, 0, 0, 0, singleString));
+                        singleString = null;
+                        p += SZ_ZONE_TEXT;
+                    }
+                    case QT_ZONE_COLOR -> {
+                        // b = 0xRRGGBB
+                        events.add(new Ev(type, 0, 0, bgr(h, p + 1), null));
+                        p += SZ_ZONE_COLOR;
+                    }
+                    case QT_ZONE_VALUE -> {
+                        events.add(new Ev(type, 0, le(h, p + 1, 8), 0, null));
+                        p += SZ_ZONE_VALUE;
+                    }
+                    case QT_MESSAGE, QT_MESSAGE_COLOR -> {
+                        // time absolute, a = metadata, b = 0xRRGGBB (or -1 without color), str = text
+                        assertNotNull(singleString, "Message must be preceded by SingleStringData");
+                        final boolean colored = type == QT_MESSAGE_COLOR;
+                        final int size = colored ? SZ_MESSAGE_COLOR : SZ_MESSAGE;
+                        events.add(new Ev(type, le(h, p + 1, 8), h[p + size - 1] & 0xFF, colored ? bgr(h, p + 9) : -1, singleString));
+                        singleString = null;
+                        p += size;
+                    }
+                    case QT_MESSAGE_APP_INFO -> {
+                        assertNotNull(singleString, "MessageAppInfo must be preceded by SingleStringData");
+                        events.add(new Ev(type, le(h, p + 1, 8), 0, 0, singleString));
+                        singleString = null;
+                        p += SZ_MESSAGE_APP_INFO;
+                    }
+                    case QT_MESSAGE_LITERAL, QT_MESSAGE_LITERAL_COLOR -> {
+                        // time absolute, a = text pointer, b = metadata | rgb << 8 (rgb = 0 without color)
+                        final boolean colored = type == QT_MESSAGE_LITERAL_COLOR;
+                        final long tagged = le(h, p + (colored ? 12 : 9), 8);
+                        final long rgb = colored ? bgr(h, p + 9) : 0;
+                        events.add(new Ev(type, le(h, p + 1, 8), tagged >>> 8, (tagged & 0xFF) | (rgb << 8), null));
+                        p += colored ? SZ_MESSAGE_LITERAL_COLOR : SZ_MESSAGE_LITERAL;
+                    }
+                    case QT_FRAME_MARK_MSG_START, QT_FRAME_MARK_MSG_END -> {
+                        events.add(new Ev(type, le(h, p + 1, 8), le(h, p + 9, 8), 0, null));
+                        p += SZ_FRAME_MARK;
+                    }
                     case QT_GPU_NEW_CONTEXT -> {
                         // time = cpuTime, a = gpuTime, b = thread<<32 | flags<<16 | context<<8 | type, str = period
                         final long b = (le(h, p + 17, 4) << 32) | ((h[p + 26] & 0xFF) << 16) | ((h[p + 25] & 0xFF) << 8) | (h[p + 27] & 0xFF);
@@ -233,7 +281,10 @@ class TracyProtocolIntegrationTest {
 
         /** Читает кадры, пока не появится событие типа {@code type}; возвращает его. */
         Ev await(int type) throws IOException {
+            // KeepAlive arrives every second, so the socket timeout alone never fires for a missing event.
+            final long deadline = System.nanoTime() + 20_000_000_000L;
             for (int scanned = 0; ; ) {
+                assertTrue(System.nanoTime() < deadline, "event type " + type + " did not arrive within 20 s");
                 for (; scanned < events.size(); scanned++) {
                     if (events.get(scanned).type == type) return events.remove(scanned);
                 }

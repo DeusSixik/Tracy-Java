@@ -1,17 +1,47 @@
 plugins {
-    id 'java'
+    id 'java-library'
+    id 'maven-publish'
     // Только для бенчмарков (src/jmh); в runtime-артефакт клиента зависимостей не попадает.
     id 'me.champeau.jmh' version '0.7.3'
 }
 
-group = 'net.sixik.tracy'
-version = '1.0-SNAPSHOT'
+// JitPack exports GROUP / ARTIFACT / VERSION (com.github.DeusSixik / Tracy-Java / <git tag>); the release workflow
+// passes -PreleaseVersion=<tag>. Local builds stay on a SNAPSHOT version.
+group = System.getenv('GROUP') ?: 'dev.sixik.tracy'
+version = System.getenv('VERSION') ?: (findProperty('releaseVersion') ?: '1.0.0-SNAPSHOT')
+def artifactName = System.getenv('ARTIFACT') ?: 'tracy-java'
+base { archivesName = artifactName } // jar names in build/libs and on GitHub releases match the artifact
 
 java {
     toolchain {
         languageVersion = JavaLanguageVersion.of(21)
     }
+    withSourcesJar()
+    withJavadocJar()
 }
+
+// Demo programs (Main, demo.ManualTestApp) are not part of the library artifacts; runManualTest still runs them
+// from the compiled classes.
+def demoClasses = ['dev/sixik/tracy/Main.*', 'dev/sixik/tracy/Main$*', 'dev/sixik/tracy/demo/**']
+
+tasks.named('jar') {
+    exclude demoClasses
+    manifest {
+        attributes(
+                'Implementation-Title': 'Tracy Java client',
+                'Implementation-Version': project.version,
+                'Automatic-Module-Name': 'dev.sixik.tracy'
+        )
+    }
+}
+tasks.named('sourcesJar') { exclude demoClasses }
+tasks.named('javadoc') {
+    exclude demoClasses
+    options.encoding = 'UTF-8'
+    // Only the public API matters for consumers; internal comments use free-form HTML.
+    options.addStringOption('Xdoclint:none', '-quiet')
+}
+tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
 
 repositories {
     mavenCentral()
@@ -26,6 +56,8 @@ dependencies {
 
 test {
     useJUnitPlatform()
+    // Tests must not announce themselves to Tracy GUIs on the LAN; the broadcast test enables it explicitly.
+    systemProperty "tracy.broadcast", "false"
 }
 
 // Ручная проверка в GUI Tracy: ./gradlew runManualTest [--args="9000"]
@@ -33,7 +65,7 @@ tasks.register('runManualTest', JavaExec) {
     group = 'application'
     description = 'Runs the manual Tracy test app (connect Tracy GUI v0.15.0 to 127.0.0.1:8086).'
     classpath = sourceSets.main.runtimeClasspath
-    mainClass = 'net.sixik.tracy.demo.ManualTestApp'
+    mainClass = 'dev.sixik.tracy.demo.ManualTestApp'
     standardInput = System.in
 }
 
@@ -42,4 +74,25 @@ jmh {
     profilers = ['gc']
     // Выборочный запуск: ./gradlew jmh -PjmhInclude=TracyLz4Benchmark
     if (project.hasProperty('jmhInclude')) includes = [project.property('jmhInclude')]
+    // Extra JVM flags / fork count for experiments: -PjmhJvmArgs="-Dtracy.ringSlots=4194304" -PjmhForks=4
+    if (project.hasProperty('jmhJvmArgs')) jvmArgsAppend = project.property('jmhJvmArgs').toString().split(' ').toList()
+    if (project.hasProperty('jmhForks')) fork = project.property('jmhForks').toString().toInteger()
+}
+
+publishing {
+    publications {
+        maven(MavenPublication) {
+            from components.java
+            artifactId = artifactName
+            pom {
+                name = 'Tracy Java client'
+                description = 'Pure-Java, zero-allocation client for the Tracy profiler (protocol of Tracy v0.15.0).'
+                url = 'https://github.com/DeusSixik/Tracy-Java'
+                scm {
+                    url = 'https://github.com/DeusSixik/Tracy-Java'
+                    connection = 'scm:git:https://github.com/DeusSixik/Tracy-Java.git'
+                }
+            }
+        }
+    }
 }
