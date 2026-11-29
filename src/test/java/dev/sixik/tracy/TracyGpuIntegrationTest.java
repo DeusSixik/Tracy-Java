@@ -1,7 +1,7 @@
-package net.sixik.tracy;
+package dev.sixik.tracy;
 
-import net.sixik.tracy.TracyProtocolIntegrationTest.Ev;
-import net.sixik.tracy.TracyProtocolIntegrationTest.FakeGui;
+import dev.sixik.tracy.TracyProtocolIntegrationTest.Ev;
+import dev.sixik.tracy.TracyProtocolIntegrationTest.FakeGui;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 
@@ -11,7 +11,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.SynchronousQueue;
 
-import static net.sixik.tracy.TracyProtocol.*;
+import static dev.sixik.tracy.TracyProtocol.*;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**

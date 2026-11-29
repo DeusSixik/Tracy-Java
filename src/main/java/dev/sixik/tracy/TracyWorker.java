@@ -1,9 +1,14 @@
-package net.sixik.tracy;
+package dev.sixik.tracy;
 
 import java.io.EOFException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.StandardProtocolFamily;
+import java.net.StandardSocketOptions;
+import java.nio.channels.DatagramChannel;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
@@ -161,6 +166,54 @@ final class TracyWorker {
      */
     private int deferCurLen, deferPrevLen;
 
+    // ---- Messages and frames
+
+    /**
+     * Number of {@link Tracy#appInfo} lines sent on the active connection.
+     */
+    private int appInfoSent;
+    /**
+     * Discontinuous frame sets currently open on the wire, as a bitset over frame name string IDs.
+     * {@code FrameMarkMsgEnd} without an open frame is a fatal {@code FrameEndFailure} on the server, and a second
+     * {@code FrameMarkMsgStart} corrupts the frame list, so both are dropped.
+     */
+    private long[] frameOpen = new long[64];
+    /**
+     * FrameMarkMsgStart/End records of the current pass as pairs {@code [type | id << 8, time]}. Like GPU times they
+     * are emitted one pass later and sorted by time: start and end may come from different threads, and the server
+     * requires them in time order.
+     */
+    private long[] frameCur = new long[64];
+    /**
+     * Frame records of the previous pass, emitted at the end of the current pass.
+     */
+    private long[] framePrev = new long[64];
+    /**
+     * Valid long counts in {@link #frameCur} and {@link #framePrev}.
+     */
+    private int frameCurLen, framePrevLen;
+
+    // ---- UDP discovery broadcast
+
+    /**
+     * Broadcast socket, or {@code null} when disabled ({@code -Dtracy.broadcast=false}) or unavailable.
+     */
+    private DatagramChannel broadcast;
+    /**
+     * Broadcast destination: {@code 255.255.255.255:8086} by default, {@code 127.255.255.255} when listening on
+     * loopback only (mirrors {@code TRACY_ONLY_LOCALHOST}); overridable via {@code -Dtracy.broadcastAddress}
+     * and {@code -Dtracy.broadcastPort}.
+     */
+    private InetSocketAddress broadcastTarget;
+    /**
+     * Prepared {@code BroadcastMessage}; only {@code activeTime} changes between sends.
+     */
+    private ByteBuffer broadcastMsg;
+    /**
+     * {@link System#nanoTime()} of the last broadcast; 0 forces an immediate send.
+     */
+    private long lastBroadcast;
+
     TracyWorker(ServerSocketChannel server) {
         this.server = server;
     }
@@ -174,10 +227,13 @@ final class TracyWorker {
      */
     void run() {
         long lastCleanup = System.nanoTime();
+        openBroadcast();
         try {
             while (Tracy.running) {
                 final SocketChannel ch = server.accept();
                 if (ch != null) {
+                    sendBroadcast(-1); // "busy": GUIs grey the entry out while a session is active
+                    lastBroadcast = 0;
                     try {
                         serve(ch);
                     } catch (IOException ignored) {
@@ -199,10 +255,21 @@ final class TracyWorker {
                     Tracy.removeDeadThreads();
                     lastCleanup = now;
                 }
+                if (lastBroadcast == 0 || now - lastBroadcast > BROADCAST_INTERVAL_NS) {
+                    sendBroadcast((int) (System.currentTimeMillis() / 1000L - Tracy.epochSeconds));
+                    lastBroadcast = now;
+                }
                 LockSupport.parkNanos(10_000_000L);
             }
         } catch (IOException ignored) {
         } finally {
+            sendBroadcast(-1); // client is going away
+            if (broadcast != null) {
+                try {
+                    broadcast.close();
+                } catch (IOException ignored) {
+                }
+            }
             Tracy.connection = 0;
             try {
                 server.close();
@@ -250,6 +317,9 @@ final class TracyWorker {
         refGpu = 0;
         deferCurLen = deferPrevLen = 0;
         for (long[] bits : gpuPending) if (bits != null) java.util.Arrays.fill(bits, 0L);
+        appInfoSent = 0;
+        frameCurLen = framePrevLen = 0;
+        java.util.Arrays.fill(frameOpen, 0L);
         queries.clear();
         curConn = 0;
         accepting = false;
@@ -269,6 +339,7 @@ final class TracyWorker {
             sendPlotConfigs();
             if (gpuContextsSent < Tracy.gpuContextCount)
                 sendGpuContexts(Tracy.gpuContextCount - 1); // announce all contexts per connection
+            if (appInfoSent < Tracy.appInfoCount) sendAppInfo();
             final boolean any = drainThreads();
             final boolean hadData = pos != start;
             if (hadData) commit();
@@ -307,6 +378,9 @@ final class TracyWorker {
         sendPlotConfigs();
         drainThreads();                // finish sending events already stamped with curConn
         flushGpuDeferred();            // flush trailing deferred GpuTime entries now that all zones are drained
+        emitFrames(framePrev, framePrevLen);
+        emitFrames(frameCur, frameCurLen);
+        framePrevLen = frameCurLen = 0;
         accepting = false;
         need(1);
         out.put(pos++, QT_TERMINATE);
@@ -318,6 +392,64 @@ final class TracyWorker {
             if (pos != start) commit();
             if (q == Q_TERMINATE) return;
             LockSupport.parkNanos(1_000_000L);
+        }
+    }
+
+    // =============================================================================================
+    // UDP discovery broadcast
+    // =============================================================================================
+
+    /**
+     * Opens the broadcast socket and prepares the {@code BroadcastMessage}. Failures only disable discovery.
+     */
+    private void openBroadcast() {
+        if (!Boolean.parseBoolean(System.getProperty("tracy.broadcast", "true"))) return;
+        try {
+            final InetSocketAddress local = (InetSocketAddress) server.getLocalAddress();
+            final boolean loopbackOnly = local.getAddress().isLoopbackAddress();
+            final String addr = System.getProperty("tracy.broadcastAddress", loopbackOnly ? "127.255.255.255" : "255.255.255.255");
+            broadcastTarget = new InetSocketAddress(InetAddress.getByName(addr), Integer.getInteger("tracy.broadcastPort", BROADCAST_PORT));
+            broadcastMsg = buildBroadcast(local.getPort(), programName());
+            broadcast = DatagramChannel.open(StandardProtocolFamily.INET);
+            broadcast.setOption(StandardSocketOptions.SO_BROADCAST, true);
+            broadcast.configureBlocking(false);
+        } catch (IOException | RuntimeException e) {
+            broadcast = null;
+        }
+    }
+
+    /**
+     * Builds {@code BroadcastMessage} (version 3) truncated to {@code 20 + strlen(programName) + 1} bytes.
+     *
+     * @param listenPort  TCP data port the GUI should connect to.
+     * @param programName process name shown in the GUI's discovery list.
+     * @return buffer positioned at 0 with limit = message length.
+     */
+    static ByteBuffer buildBroadcast(int listenPort, String programName) {
+        final byte[] name = programName.getBytes(StandardCharsets.UTF_8);
+        final int n = Math.min(name.length, PROGRAM_NAME_SIZE - 1);
+        final ByteBuffer b = ByteBuffer.allocate(BC_PROGRAM_NAME + n + 1).order(ByteOrder.LITTLE_ENDIAN);
+        b.putShort(BC_VERSION, BROADCAST_VERSION);
+        b.putShort(BC_LISTEN_PORT, (short) listenPort);
+        b.putInt(BC_PROTOCOL, PROTOCOL_VERSION);
+        b.putLong(BC_PID, ProcessHandle.current().pid());
+        b.put(BC_PROGRAM_NAME, name, 0, n); // trailing NUL comes from zero-initialised buffer
+        return b;
+    }
+
+    /**
+     * Sends one broadcast datagram.
+     *
+     * @param activeTime seconds since client start, or -1 when a session starts / the client exits.
+     */
+    private void sendBroadcast(int activeTime) {
+        if (broadcast == null) return;
+        broadcastMsg.putInt(BC_ACTIVE_TIME, activeTime);
+        broadcastMsg.clear();
+        try {
+            broadcast.send(broadcastMsg, broadcastTarget);
+        } catch (IOException | RuntimeException e) {
+            // No route / broadcast forbidden on this network: discovery is best-effort, keep the TCP server running.
         }
     }
 
@@ -373,11 +505,13 @@ final class TracyWorker {
     }
 
     private static long totalFrames() {
-        long sum = 0;
-        final Tracy.ThreadBuf[] ts = Tracy.threads;
-        final int n = Tracy.threadCount;
-        for (int i = 0; i < n; i++) sum += ts[i].frames;
-        return sum;
+        synchronized (Tracy.class) { // consistent with removeDeadThreads moving counts into deadFrames
+            long sum = Tracy.deadFrames;
+            final Tracy.ThreadBuf[] ts = Tracy.threads;
+            final int n = Tracy.threadCount;
+            for (int i = 0; i < n; i++) sum += ts[i].frames;
+            return sum;
+        }
     }
 
     private static long processStartSeconds() {
@@ -444,10 +578,10 @@ final class TracyWorker {
             while (tail != head) {
                 final long hdr = ring[(int) tail & m];
                 final int type = (int) hdr & 0xFF;
-                final int len = recLen[type];
-                if (accepting && (int) (hdr >>> 32) == curConn) {
-                    encode(tb, type, (int) (hdr >>> 8) & Tracy.MAX_ID, ring[(int) (tail + 1) & m], ring, (int) (tail + 2) & m);
-                }
+                final int id = (int) (hdr >>> 8) & Tracy.MAX_ID;
+                final int base = recLen[type];
+                final int len = base >= 0 ? base : -base + ((id + 7) >>> 3);
+                if (accepting && (int) (hdr >>> 32) == curConn) encode(tb, type, id, ring, tail);
                 tail += len;
             }
             Tracy.TAIL.setRelease(tb, tail);
@@ -459,6 +593,12 @@ final class TracyWorker {
         deferPrevLen = deferCurLen;
         deferCur = swap;
         deferCurLen = 0;
+        emitFrames(framePrev, framePrevLen);
+        final long[] fswap = framePrev;
+        framePrev = frameCur;
+        framePrevLen = frameCurLen;
+        frameCur = fswap;
+        frameCurLen = 0;
         return any;
     }
 
@@ -521,6 +661,124 @@ final class TracyWorker {
             out.putShort(pos + 1, (short) (len - 256));
             System.arraycopy(bytes, 0, buf, pos + 3, len);
             pos += 3 + len;
+        }
+    }
+
+    // =============================================================================================
+    // Messages, zone extras, frames
+    // =============================================================================================
+
+    /**
+     * Sends a SingleStringData(8) whose bytes are packed little-endian in ring longs, reserving room for the
+     * item that follows so both land in the same frame.
+     *
+     * @param ring     thread ring.
+     * @param at       absolute index of the first data long.
+     * @param len      text length in bytes (&le; 65535).
+     * @param itemSize size of the queue item written right after the string.
+     * @throws IOException on send failure.
+     */
+    private void singleStringFromRing(long[] ring, long at, int len, int itemSize) throws IOException {
+        final int hdr = len <= 255 ? 2 : 3;
+        need(hdr + len + itemSize);
+        if (len <= 255) {
+            out.put(pos, QT_SINGLE_STRING_DATA8);
+            out.put(pos + 1, (byte) len);
+        } else {
+            out.put(pos, QT_SINGLE_STRING_DATA);
+            out.putShort(pos + 1, (short) (len - 256));
+        }
+        int p = pos + hdr;
+        final int m = ring.length - 1;
+        final int full = len >>> 3;
+        for (int k = 0; k < full; k++, p += 8) out.putLong(p, ring[(int) (at + k) & m]);
+        long v = ring[(int) (at + full) & m];
+        for (int k = len & 7; k > 0; k--, v >>>= 8) buf[p++] = (byte) v;
+        pos = p;
+    }
+
+    /**
+     * Writes a color as the wire byte order {@code b, g, r}.
+     *
+     * @param off absolute offset in {@link #buf}.
+     * @param rgb color {@code 0xRRGGBB}.
+     */
+    private void putBgr(int off, int rgb) {
+        buf[off] = (byte) rgb;
+        buf[off + 1] = (byte) (rgb >>> 8);
+        buf[off + 2] = (byte) (rgb >>> 16);
+    }
+
+    /**
+     * Sends application info lines not yet sent on this connection ({@code MessageAppInfo} + SingleStringData).
+     *
+     * @throws IOException on send failure.
+     */
+    private void sendAppInfo() throws IOException {
+        final int[] ids = Tracy.appInfo;
+        final int n = Math.min(Tracy.appInfoCount, ids.length);
+        while (appInfoSent < n) {
+            final byte[] text = stringBytes(ids[appInfoSent++]);
+            sendSingleString(text.length > 0xFFFF ? java.util.Arrays.copyOf(text, 0xFFFF) : text);
+            need(SZ_MESSAGE_APP_INFO);
+            out.put(pos, QT_MESSAGE_APP_INFO);
+            out.putLong(pos + 1, System.nanoTime()); // absolute time
+            pos += SZ_MESSAGE_APP_INFO;
+        }
+    }
+
+    /**
+     * Queues a FrameMarkMsgStart/End record for emission at the end of the next pass.
+     *
+     * @param key  {@code type | (frameId << 8)}.
+     * @param time event time, ns.
+     */
+    private void deferFrame(long key, long time) {
+        if (frameCurLen + 2 > frameCur.length) frameCur = java.util.Arrays.copyOf(frameCur, frameCur.length * 2);
+        frameCur[frameCurLen] = key;
+        frameCur[frameCurLen + 1] = time;
+        frameCurLen += 2;
+    }
+
+    /**
+     * Sorts a batch of frame records by time (insertion sort: batches are tiny and almost sorted) and emits them,
+     * dropping a Start for an already open frame set and an End without an open one.
+     *
+     * @param f   pairs {@code [key, time]}.
+     * @param len valid long count.
+     * @throws IOException on send failure.
+     */
+    private void emitFrames(long[] f, int len) throws IOException {
+        for (int i = 2; i < len; i += 2) {
+            final long k = f[i], t = f[i + 1];
+            int j = i - 2;
+            while (j >= 0 && f[j + 1] > t) {
+                f[j + 2] = f[j];
+                f[j + 3] = f[j + 1];
+                j -= 2;
+            }
+            f[j + 2] = k;
+            f[j + 3] = t;
+        }
+        for (int i = 0; i < len; i += 2) {
+            final int type = (int) f[i] & 0xFF;
+            final int id = (int) (f[i] >>> 8);
+            final int word = id >>> 6;
+            if (word >= frameOpen.length) frameOpen = java.util.Arrays.copyOf(frameOpen, Math.max(word + 1, frameOpen.length * 2));
+            final long bit = 1L << id;
+            final boolean open = (frameOpen[word] & bit) != 0;
+            if (type == Tracy.EV_FRAME_START) {
+                if (open) continue;
+                frameOpen[word] |= bit;
+            } else {
+                if (!open) continue;
+                frameOpen[word] &= ~bit;
+            }
+            need(SZ_FRAME_MARK);
+            out.put(pos, type == Tracy.EV_FRAME_START ? QT_FRAME_MARK_MSG_START : QT_FRAME_MARK_MSG_END);
+            out.putLong(pos + 1, f[i + 1]); // absolute: FrameMarkMsg* >= Terminate
+            out.putLong(pos + 9, id);
+            pos += SZ_FRAME_MARK;
         }
     }
 
@@ -651,15 +909,17 @@ final class TracyWorker {
     /**
      * Translates one internal ring record into a wire {@code QueueItem} (port of {@code Profiler::Dequeue}).
      *
-     * @param tb       owning thread's buffer.
-     * @param type     internal record type.
-     * @param id       location or plot ID.
-     * @param t        event timestamp, ns.
-     * @param ring     ring array (for reading plot/extra values).
-     * @param valueIdx ring index of the payload long.
+     * @param tb   owning thread's buffer.
+     * @param type internal record type.
+     * @param id   header id field (location, plot, string ID or text byte length).
+     * @param ring ring array.
+     * @param at   absolute ring index of the record header.
      * @throws IOException if flushing an intermediate frame fails.
      */
-    private void encode(Tracy.ThreadBuf tb, int type, int id, long t, long[] ring, int valueIdx) throws IOException {
+    private void encode(Tracy.ThreadBuf tb, int type, int id, long[] ring, long at) throws IOException {
+        final int m = ring.length - 1;
+        final long t = ring[(int) (at + 1) & m];
+        final int valueIdx = (int) (at + 2) & m;
         switch (type) {
             case Tracy.EV_ZONE_BEGIN -> {
                 tb.sentDepth++;
@@ -679,8 +939,67 @@ final class TracyWorker {
                 need(SZ_FRAME_MARK);
                 out.put(pos, QT_FRAME_MARK_MSG);
                 out.putLong(pos + 1, t);
-                out.putLong(pos + 9, 0L);
+                out.putLong(pos + 9, id); // frame name pointer; 0 = main frame
                 pos += SZ_FRAME_MARK;
+            }
+            case Tracy.EV_FRAME_START, Tracy.EV_FRAME_END -> deferFrame(type | ((long) id << 8), t);
+            case Tracy.EV_ZONE_TEXT, Tracy.EV_ZONE_NAME -> {
+                // Applies to the top of the server-side zone stack: without a zone open on the wire the server
+                // reports ZoneTextFailure / ZoneNameFailure.
+                if (tb.sentDepth == 0) return;
+                threadContext(tb.threadId);
+                singleStringFromRing(ring, at + 1, id, SZ_ZONE_TEXT);
+                out.put(pos++, type == Tracy.EV_ZONE_TEXT ? QT_ZONE_TEXT : QT_ZONE_NAME);
+            }
+            case Tracy.EV_ZONE_COLOR -> {
+                if (tb.sentDepth == 0) return;
+                threadContext(tb.threadId);
+                need(SZ_ZONE_COLOR);
+                out.put(pos, QT_ZONE_COLOR);
+                out.put(pos + 1, (byte) id);          // b
+                out.put(pos + 2, (byte) (id >>> 8));  // g
+                out.put(pos + 3, (byte) (id >>> 16)); // r
+                pos += SZ_ZONE_COLOR;
+            }
+            case Tracy.EV_ZONE_VALUE -> {
+                if (tb.sentDepth == 0) return;
+                threadContext(tb.threadId);
+                need(SZ_ZONE_VALUE);
+                out.put(pos, QT_ZONE_VALUE);
+                out.putLong(pos + 1, t); // [1] holds the value
+                pos += SZ_ZONE_VALUE;
+            }
+            case Tracy.EV_MESSAGE -> {
+                // Message time is absolute (no RefTime on the server); ThreadContext selects the message thread.
+                threadContext(tb.threadId);
+                final long meta = ring[valueIdx];
+                final boolean colored = (meta & (1L << 32)) != 0;
+                final int size = colored ? SZ_MESSAGE_COLOR : SZ_MESSAGE;
+                singleStringFromRing(ring, at + 3, id, size);
+                out.put(pos, colored ? QT_MESSAGE_COLOR : QT_MESSAGE);
+                out.putLong(pos + 1, t);
+                if (colored) putBgr(pos + 9, (int) (meta >>> 8));
+                out.put(pos + size - 1, (byte) meta); // metadata
+                pos += size;
+            }
+            case Tracy.EV_MESSAGE_LITERAL -> {
+                threadContext(tb.threadId);
+                final long meta = ring[valueIdx];
+                final long tagged = ((long) id << 8) | (meta & 0xFF); // TaggedUserlandAddress(ptr, metadata)
+                if ((meta & (1L << 32)) != 0) {
+                    need(SZ_MESSAGE_LITERAL_COLOR);
+                    out.put(pos, QT_MESSAGE_LITERAL_COLOR);
+                    out.putLong(pos + 1, t);
+                    putBgr(pos + 9, (int) (meta >>> 8));
+                    out.putLong(pos + 12, tagged);
+                    pos += SZ_MESSAGE_LITERAL_COLOR;
+                } else {
+                    need(SZ_MESSAGE_LITERAL);
+                    out.put(pos, QT_MESSAGE_LITERAL);
+                    out.putLong(pos + 1, t);
+                    out.putLong(pos + 9, tagged);
+                    pos += SZ_MESSAGE_LITERAL;
+                }
             }
             case Tracy.EV_PLOT_INT, Tracy.EV_PLOT_DOUBLE, Tracy.EV_PLOT_FLOAT -> {
                 threadContext(tb.threadId);

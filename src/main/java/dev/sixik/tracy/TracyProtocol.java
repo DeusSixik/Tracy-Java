@@ -1,4 +1,4 @@
-package net.sixik.tracy;
+package dev.sixik.tracy;
 
 /**
  * Constants for the Tracy {@code v0.15.0} binary wire protocol ({@code ProtocolVersion = 83}).
@@ -267,6 +267,78 @@ final class TracyProtocol {
      * {@code GpuContextType}: valid values 1..10 (0 = Invalid, rejected by the server).
      */
     static final int GPU_CONTEXT_TYPE_MAX = 10;
+
+    // ---- Messages, zone extras, named frames.
+
+    /**
+     * QueueType codes. {@code ZoneText}/{@code ZoneName}/{@code Message*}/{@code MessageAppInfo} are preceded by a
+     * SingleStringData(8) carrying the text; {@code MessageLiteral*} reference a string by pointer (server issues
+     * {@code ServerQueryString}).
+     */
+    static final byte QT_ZONE_TEXT = 0, QT_ZONE_NAME = 1, QT_MESSAGE = 2, QT_MESSAGE_COLOR = 3, QT_MESSAGE_APP_INFO = 6;
+    static final byte QT_ZONE_COLOR = 81, QT_ZONE_VALUE = 82, QT_FRAME_MARK_MSG_START = 84, QT_FRAME_MARK_MSG_END = 85;
+    static final byte QT_MESSAGE_LITERAL = 91, QT_MESSAGE_LITERAL_COLOR = 92;
+
+    /**
+     * ZoneText / ZoneName: hdr only (text arrives in the preceding SingleStringData).
+     */
+    static final int SZ_ZONE_TEXT = 1;
+    /**
+     * ZoneColor: hdr + {@code uint8 b}@1, {@code g}@2, {@code r}@3.
+     */
+    static final int SZ_ZONE_COLOR = 4;
+    /**
+     * ZoneValue: hdr + {@code uint64 value}@1.
+     */
+    static final int SZ_ZONE_VALUE = 9;
+    /**
+     * Message: hdr + {@code int64 time}@1 (absolute) + {@code uint8 metadata}@9.
+     * <p>The client keeps {@code QueueMessageFat} in its queue and sends only the first 10 bytes: the low byte of the
+     * little-endian {@code TaggedUserlandAddress} is exactly the metadata tag.
+     */
+    static final int SZ_MESSAGE = 10;
+    /**
+     * MessageColor: hdr + {@code int64 time}@1 + {@code b}@9, {@code g}@10, {@code r}@11 + {@code uint8 metadata}@12.
+     */
+    static final int SZ_MESSAGE_COLOR = 13;
+    /**
+     * MessageAppInfo: hdr + {@code int64 time}@1 (absolute).
+     */
+    static final int SZ_MESSAGE_APP_INFO = 9;
+    /**
+     * MessageLiteral: hdr + {@code int64 time}@1 + {@code uint64 textAndMetadata}@9 = {@code (ptr << 8) | metadata}.
+     */
+    static final int SZ_MESSAGE_LITERAL = 17;
+    /**
+     * MessageLiteralColor: hdr + {@code int64 time}@1 + {@code b g r}@9..11 + {@code uint64 textAndMetadata}@12.
+     */
+    static final int SZ_MESSAGE_LITERAL_COLOR = 20;
+
+    /**
+     * {@code MessageSourceType::User}; metadata = {@code severity << 4 | source}.
+     */
+    static final int MESSAGE_SOURCE_USER = 0;
+
+    // ---- UDP discovery broadcast (BroadcastMessage, BroadcastVersion 3).
+
+    /**
+     * {@code BroadcastVersion}.
+     */
+    static final short BROADCAST_VERSION = 3;
+    /**
+     * Offsets in {@code BroadcastMessage}: {@code uint16 broadcastVersion}@0, {@code uint16 listenPort}@2,
+     * {@code uint32 protocolVersion}@4, {@code uint64 pid}@8, {@code int32 activeTime}@16 (seconds since start,
+     * -1 = "client is busy/gone"), {@code char programName[64]}@20. Sent length = 20 + strlen(programName) + 1.
+     */
+    static final int BC_VERSION = 0, BC_LISTEN_PORT = 2, BC_PROTOCOL = 4, BC_PID = 8, BC_ACTIVE_TIME = 16, BC_PROGRAM_NAME = 20;
+    /**
+     * Default UDP port the GUI listens on for broadcasts ({@code TRACY_BROADCAST_PORT}, independent of the data port).
+     */
+    static final int BROADCAST_PORT = 8086;
+    /**
+     * Interval between broadcasts while waiting for a connection, ns (3 s, as in {@code Profiler::Worker}).
+     */
+    static final long BROADCAST_INTERVAL_NS = 3_000_000_000L;
 
     /**
      * {@code ProtocolOffset16Bit = 1 << 16}: delta time bias for the 32-bit event encoding.

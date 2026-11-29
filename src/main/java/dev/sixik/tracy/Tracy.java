@@ -1,4 +1,4 @@
-package net.sixik.tracy;
+package dev.sixik.tracy;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -94,6 +94,21 @@ public final class Tracy {
      * The 24-bit id field packs an 8-bit context and 16-bit queryId, keeping most GPU records to 16 bytes.
      */
     static final int EV_GPU_ZONE_BEGIN = 7, EV_GPU_ZONE_END = 8, EV_GPU_TIME = 9, EV_GPU_TIME_SYNC = 10;
+    /**
+     * Zone extras, messages and named frames. Layout:
+     * <ul>
+     *   <li>{@code ZONE_TEXT}, {@code ZONE_NAME}: header.id = UTF-8 byte length; then {@code ceil(len / 8)} longs of
+     *       little-endian packed UTF-8 bytes;</li>
+     *   <li>{@code ZONE_COLOR}: header.id = {@code 0xRRGGBB} (1 long);</li>
+     *   <li>{@code ZONE_VALUE}: [1] = value;</li>
+     *   <li>{@code MESSAGE}: header.id = byte length; [1] = time; [2] = {@link #messageMeta}; then text longs;</li>
+     *   <li>{@code MESSAGE_LITERAL}: header.id = string ID; [1] = time; [2] = {@link #messageMeta};</li>
+     *   <li>{@code FRAME} (named or main), {@code FRAME_START}, {@code FRAME_END}: header.id = frame name string ID
+     *       (0 = main frame); [1] = time.</li>
+     * </ul>
+     */
+    static final int EV_ZONE_TEXT = 11, EV_ZONE_NAME = 12, EV_ZONE_COLOR = 13, EV_ZONE_VALUE = 14,
+            EV_MESSAGE = 15, EV_MESSAGE_LITERAL = 16, EV_FRAME_START = 17, EV_FRAME_END = 18;
 
     /**
      * Record length in longs indexed by internal record type.
@@ -105,8 +120,35 @@ public final class Tracy {
             REC_PLOT, REC_PLOT, REC_PLOT,
             REC_PLOT,               // GPU_ZONE_BEGIN
             REC_SHORT, REC_SHORT,   // GPU_ZONE_END, GPU_TIME
-            REC_PLOT                // GPU_TIME_SYNC
+            REC_PLOT,               // GPU_TIME_SYNC
+            -1, -1,                 // ZONE_TEXT, ZONE_NAME: variable, base 1
+            1, 2,                   // ZONE_COLOR, ZONE_VALUE
+            -3,                     // MESSAGE: variable, base 3
+            REC_PLOT,               // MESSAGE_LITERAL
+            REC_SHORT, REC_SHORT    // FRAME_START, FRAME_END
     };
+
+    /**
+     * Total record length in longs. Negative {@link #REC_LEN} entries mark text records whose header id holds the
+     * UTF-8 byte length:
+     * <pre>
+     *   len = -REC_LEN[type] + ceil(bytes / 8)
+     * </pre>
+     *
+     * @param type record type.
+     * @param id   header id field.
+     * @return record length in longs.
+     */
+    static int recordLength(int type, int id) {
+        final int base = REC_LEN[type];
+        return base >= 0 ? base : -base + ((id + 7) >>> 3);
+    }
+
+    /**
+     * Longest text in bytes carried by one record: Tracy's {@code uint16} size limit, and at most half a ring so a
+     * record always fits.
+     */
+    static final int MAX_TEXT_BYTES = Math.min(0xFFFF, (RING_LONGS / 2 - 3) * 8);
 
     /**
      * Packs a record header.
@@ -264,6 +306,17 @@ public final class Tracy {
      */
     private static final VarHandle GPU_QUERY = MethodHandles.arrayElementVarHandle(int[].class);
 
+    // ---- Application info lines (MessageAppInfo), re-sent on every connection.
+
+    /**
+     * String IDs of {@link #appInfo} lines in registration order.
+     */
+    static volatile int[] appInfo = new int[8];
+    /**
+     * Number of valid entries in {@link #appInfo}.
+     */
+    static volatile int appInfoCount;
+
     // ---- Threads.
 
     /**
@@ -327,6 +380,15 @@ public final class Tracy {
          * Number of {@link Tracy#frameMark()} calls by this thread; read unsynchronized for stats only.
          */
         long frames;
+        /**
+         * Number of times this thread found its ring full and had to wait for the worker
+         * ({@link #waitForRoom}); written only on that slow path, read unsynchronized for stats.
+         */
+        long stalls;
+        /**
+         * Total time spent waiting in {@link #waitForRoom}, ns.
+         */
+        long stallNanos;
 
         ProducerFields() {
             this.ring = new long[RING_LONGS];
@@ -517,6 +579,38 @@ public final class Tracy {
     }
 
     /**
+     * Frames, ring stalls and stall time of threads whose buffers were already released by
+     * {@link #removeDeadThreads()} (guarded by the class monitor).
+     */
+    static long deadFrames, deadStalls, deadStallNanos;
+
+    /**
+     * Number of times any thread found its ring buffer full and waited for the worker. A growing value means the
+     * per-thread ring is too small for the event rate (or the worker is starved of CPU): raise
+     * {@code -Dtracy.ringSlots}. Each stall is time added to the profiled code.
+     *
+     * @return process-wide stall count since start (approximate while threads are writing).
+     */
+    public static synchronized long stallCount() {
+        long sum = deadStalls;
+        final ThreadBuf[] ts = threads;
+        for (int i = 0, n = threadCount; i < n; i++) sum += ts[i].stalls;
+        return sum;
+    }
+
+    /**
+     * Total time producer threads spent waiting for ring space, see {@link #stallCount()}.
+     *
+     * @return process-wide stall time in nanoseconds (approximate while threads are writing).
+     */
+    public static synchronized long stallNanos() {
+        long sum = deadStallNanos;
+        final ThreadBuf[] ts = threads;
+        for (int i = 0, n = threadCount; i < n; i++) sum += ts[i].stallNanos;
+        return sum;
+    }
+
+    /**
      * Estimates timer resolution as the minimum non-zero delta between consecutive {@link System#nanoTime()} calls.
      *
      * <pre>
@@ -701,7 +795,14 @@ public final class Tracy {
         for (int i = 0; i < n; i++) {
             final ThreadBuf tb = arr[i];
             final boolean drained = (long) HEAD.getAcquire(tb) == tb.tail;
-            if (tb.thread.isAlive() || !drained) arr[w++] = tb;
+            if (tb.thread.isAlive() || !drained) {
+                arr[w++] = tb;
+            } else {
+                // Keep process-wide totals when the buffer of a finished thread is released.
+                deadFrames += tb.frames;
+                deadStalls += tb.stalls;
+                deadStallNanos += tb.stallNanos;
+            }
         }
         for (int i = w; i < n; i++) arr[i] = null;
         threads = arr;
@@ -735,13 +836,28 @@ public final class Tracy {
      * Slow path for {@link #hasRoom}, separated so the fast check inlines cleanly.
      */
     private static boolean waitForRoom(ThreadBuf tb, long h, int n, int conn) {
+        long tail = (long) TAIL.getAcquire(tb);
+        tb.tailCache = tail;
+        if (h + n - tail <= RING_LONGS) return true; // the cached tail was just stale: not a stall
+        // The ring is really full: the worker fell behind (or was descheduled). Count and time the wait.
+        final long t0 = System.nanoTime();
+        boolean ok;
         for (; ; ) {
-            final long tail = (long) TAIL.getAcquire(tb);
-            tb.tailCache = tail;
-            if (h + n - tail <= RING_LONGS) return true;
-            if (connection != conn) return false;
+            if (connection != conn) {
+                ok = false;
+                break;
+            }
             Thread.onSpinWait();
+            tail = (long) TAIL.getAcquire(tb);
+            if (h + n - tail <= RING_LONGS) {
+                tb.tailCache = tail;
+                ok = true;
+                break;
+            }
         }
+        tb.stalls++;
+        tb.stallNanos += System.nanoTime() - t0;
+        return ok;
     }
 
     /**
@@ -922,6 +1038,373 @@ public final class Tracy {
     public static void plot(int plotId, double value, int conn) {
         if (conn == 0 || conn != connection) return;
         plotRecord(conn, EV_PLOT_DOUBLE, plotId, Double.doubleToRawLongBits(value));
+    }
+
+    // =============================================================================================
+    // Messages (TracyMessage / TracyMessageL / TracyAppInfo)
+    // =============================================================================================
+
+    /**
+     * {@code MessageSeverity} values for the {@code severity} parameters.
+     */
+    public static final int SEVERITY_TRACE = 0, SEVERITY_DEBUG = 1, SEVERITY_INFO = 2, SEVERITY_WARNING = 3,
+            SEVERITY_ERROR = 4, SEVERITY_FATAL = 5;
+
+    /**
+     * Packs message attributes for the ring.
+     *
+     * <pre>
+     *   metadata = (severity &lt;&lt; 4) | MessageSourceType::User
+     *   meta     = [bit 32: has color] | (rgb &lt;&lt; 8) | metadata
+     * </pre>
+     *
+     * @param severity {@code SEVERITY_*}, clamped to 0..5.
+     * @param color    {@code 0xRRGGBB}; 0 = default color (as in Tracy, pure black cannot be requested).
+     * @return packed value.
+     */
+    static long messageMeta(int severity, int color) {
+        final int sev = Math.max(SEVERITY_TRACE, Math.min(SEVERITY_FATAL, severity));
+        final long rgb = color & 0xFFFFFF;
+        return (rgb != 0 ? (1L << 32) | (rgb << 8) : 0L) | ((long) sev << 4) | TracyProtocol.MESSAGE_SOURCE_USER;
+    }
+
+    /**
+     * Logs a text message with {@link #SEVERITY_INFO} ({@code TracyMessage}). The text is copied into the thread
+     * ring as UTF-8 without allocation, so a reused {@link StringBuilder} works for formatted messages.
+     * Text longer than {@link #MAX_TEXT_BYTES} is truncated.
+     *
+     * @param text message text, non-null.
+     */
+    public static void message(CharSequence text) {
+        message(SEVERITY_INFO, text, 0);
+    }
+
+    /**
+     * Logs a colored text message ({@code TracyMessageC}).
+     *
+     * @param text  message text, non-null.
+     * @param color {@code 0xRRGGBB}; 0 = default.
+     */
+    public static void message(CharSequence text, int color) {
+        message(SEVERITY_INFO, text, color);
+    }
+
+    /**
+     * Logs a text message with explicit severity and color.
+     *
+     * @param severity {@code SEVERITY_*}.
+     * @param text     message text, non-null.
+     * @param color    {@code 0xRRGGBB}; 0 = default.
+     */
+    public static void message(int severity, CharSequence text, int color) {
+        final int conn = connection;
+        if (conn == 0) return;
+        textRecord(conn, EV_MESSAGE, text, messageMeta(severity, color));
+    }
+
+    /**
+     * Registers a constant message text for {@link #messageLiteral(int)} ({@code TracyMessageL}): the record then
+     * carries only an ID and the GUI fetches the text once.
+     *
+     * @param text message text, non-null.
+     * @return message ID (string ID).
+     */
+    public static int registerMessage(String text) {
+        return internString(text);
+    }
+
+    /**
+     * Logs a pre-registered message ({@code MessageLiteral}): fixed 24-byte record, no text copy.
+     *
+     * @param messageId ID from {@link #registerMessage}.
+     */
+    public static void messageLiteral(int messageId) {
+        messageLiteral(SEVERITY_INFO, messageId, 0);
+    }
+
+    /**
+     * Logs a pre-registered message with color ({@code MessageLiteralColor}).
+     *
+     * @param messageId ID from {@link #registerMessage}.
+     * @param color     {@code 0xRRGGBB}; 0 = default.
+     */
+    public static void messageLiteral(int messageId, int color) {
+        messageLiteral(SEVERITY_INFO, messageId, color);
+    }
+
+    /**
+     * Logs a pre-registered message with explicit severity and color.
+     *
+     * @param severity  {@code SEVERITY_*}.
+     * @param messageId ID from {@link #registerMessage}.
+     * @param color     {@code 0xRRGGBB}; 0 = default.
+     */
+    public static void messageLiteral(int severity, int messageId, int color) {
+        final int conn = connection;
+        if (conn == 0) return;
+        final ThreadBuf tb = LOCAL.get();
+        final long h = tb.head;
+        if (!hasRoom(tb, h, REC_PLOT, conn)) return;
+        final long[] ring = tb.ring;
+        final int m = ring.length - 1;
+        ring[(int) h & m] = header(EV_MESSAGE_LITERAL, messageId, conn);
+        ring[(int) (h + 2) & m] = messageMeta(severity, color);
+        ring[(int) (h + 1) & m] = System.nanoTime();
+        HEAD.setRelease(tb, h + REC_PLOT);
+    }
+
+    /**
+     * Adds a line to the trace's application info ({@code TracyAppInfo}, shown in the GUI's trace information).
+     * Lines are kept and re-sent on every GUI connection. Cold path.
+     *
+     * @param text info line, non-null.
+     */
+    public static synchronized void appInfo(String text) {
+        final int id = internString(text);
+        int[] arr = appInfo;
+        final int n = appInfoCount;
+        if (n == arr.length) arr = Arrays.copyOf(arr, n * 2);
+        arr[n] = id;
+        appInfo = arr;
+        appInfoCount = n + 1;
+    }
+
+    // =============================================================================================
+    // Zone extras (ZoneText / ZoneName / ZoneColor / ZoneValue): apply to the innermost open zone
+    // of the calling thread
+    // =============================================================================================
+
+    /**
+     * Appends text to the innermost open zone of this thread ({@code ZoneText}); repeated calls add lines.
+     * Allocation-free: UTF-8 is written straight into the thread ring.
+     *
+     * @param text zone text, non-null.
+     */
+    public static void zoneText(CharSequence text) {
+        final int conn = connection;
+        if (conn == 0) return;
+        textRecord(conn, EV_ZONE_TEXT, text, 0L);
+    }
+
+    /**
+     * Replaces the display name of the innermost open zone of this thread ({@code ZoneName}).
+     *
+     * @param name zone name, non-null.
+     */
+    public static void zoneName(CharSequence name) {
+        final int conn = connection;
+        if (conn == 0) return;
+        textRecord(conn, EV_ZONE_NAME, name, 0L);
+    }
+
+    /**
+     * Overrides the color of the innermost open zone of this thread ({@code ZoneColor}).
+     *
+     * @param color {@code 0xRRGGBB}.
+     */
+    public static void zoneColor(int color) {
+        final int conn = connection;
+        if (conn == 0) return;
+        final ThreadBuf tb = LOCAL.get();
+        final long h = tb.head;
+        if (!hasRoom(tb, h, 1, conn)) return;
+        tb.ring[(int) h & (tb.ring.length - 1)] = header(EV_ZONE_COLOR, color & 0xFFFFFF, conn);
+        HEAD.setRelease(tb, h + 1);
+    }
+
+    /**
+     * Attaches a numeric value to the innermost open zone of this thread ({@code ZoneValue}); the GUI shows it as
+     * {@code "value [0xhex]"} in the zone text.
+     *
+     * @param value value (interpreted as unsigned by the GUI).
+     */
+    public static void zoneValue(long value) {
+        final int conn = connection;
+        if (conn == 0) return;
+        final ThreadBuf tb = LOCAL.get();
+        final long h = tb.head;
+        if (!hasRoom(tb, h, 2, conn)) return;
+        final long[] ring = tb.ring;
+        final int m = ring.length - 1;
+        ring[(int) h & m] = header(EV_ZONE_VALUE, 0, conn);
+        ring[(int) (h + 1) & m] = value;
+        HEAD.setRelease(tb, h + 2);
+    }
+
+    // =============================================================================================
+    // Named and discontinuous frames (FrameMarkNamed / FrameMarkStart / FrameMarkEnd)
+    // =============================================================================================
+
+    /**
+     * Registers a frame set name for the named {@code frameMark*} overloads.
+     *
+     * @param name frame set name, non-null.
+     * @return frame name ID (string ID), never 0 (0 is the main frame).
+     */
+    public static int registerFrame(String name) {
+        return internString(name);
+    }
+
+    /**
+     * Marks the end of a frame in a named continuous frame set ({@code FrameMarkNamed}).
+     * Do not mix with {@link #frameMarkStart}/{@link #frameMarkEnd} for the same name.
+     *
+     * @param frameId ID from {@link #registerFrame}; 0 is equivalent to {@link #frameMark()}.
+     */
+    public static void frameMark(int frameId) {
+        if (frameId == 0) {
+            frameMark();
+            return;
+        }
+        frameRecord(EV_FRAME, frameId);
+    }
+
+    /**
+     * Starts a frame in a discontinuous frame set ({@code FrameMarkStart}), e.g. a loading phase or a periodic job.
+     * Must be followed by {@link #frameMarkEnd} with the same ID; may be called from any thread.
+     *
+     * @param frameId ID from {@link #registerFrame}, non-zero.
+     */
+    public static void frameMarkStart(int frameId) {
+        frameRecord(EV_FRAME_START, frameId);
+    }
+
+    /**
+     * Ends the frame opened by {@link #frameMarkStart} ({@code FrameMarkEnd}).
+     *
+     * @param frameId ID from {@link #registerFrame}, non-zero.
+     */
+    public static void frameMarkEnd(int frameId) {
+        frameRecord(EV_FRAME_END, frameId);
+    }
+
+    /**
+     * Appends a frame record (header.id = frame name ID, [1] = time).
+     *
+     * @param type    {@link #EV_FRAME}, {@link #EV_FRAME_START} or {@link #EV_FRAME_END}.
+     * @param frameId frame name ID.
+     */
+    private static void frameRecord(int type, int frameId) {
+        final int conn = connection;
+        if (conn == 0 || frameId == 0) return;
+        final ThreadBuf tb = LOCAL.get();
+        final long h = tb.head;
+        if (!hasRoom(tb, h, REC_SHORT, conn)) return;
+        final long[] ring = tb.ring;
+        final int m = ring.length - 1;
+        ring[(int) h & m] = header(type, frameId, conn);
+        ring[(int) (h + 1) & m] = System.nanoTime();
+        HEAD.setRelease(tb, h + REC_SHORT);
+    }
+
+    // =============================================================================================
+    // Allocation-free UTF-8 text records
+    // =============================================================================================
+
+    /**
+     * Writes a text record ({@link #EV_ZONE_TEXT}, {@link #EV_ZONE_NAME} or {@link #EV_MESSAGE}).
+     *
+     * @param conn active connection ID.
+     * @param type record type.
+     * @param text text, non-null.
+     * @param meta {@link #messageMeta} for messages, ignored otherwise.
+     */
+    private static void textRecord(int conn, int type, CharSequence text, long meta) {
+        final long prefix = utf8Prefix(text);
+        final int chars = (int) (prefix >>> 32);
+        final int bytes = (int) prefix;
+        final int base = -REC_LEN[type];
+        final int len = base + ((bytes + 7) >>> 3);
+        final ThreadBuf tb = LOCAL.get();
+        final long h = tb.head;
+        if (!hasRoom(tb, h, len, conn)) return;
+        final long[] ring = tb.ring;
+        final int m = ring.length - 1;
+        ring[(int) h & m] = header(type, bytes, conn);
+        if (base == 3) {
+            ring[(int) (h + 2) & m] = meta;
+            ring[(int) (h + 1) & m] = System.nanoTime();
+        }
+        writeUtf8(ring, m, h + base, text, chars);
+        HEAD.setRelease(tb, h + len);
+    }
+
+    /**
+     * Measures the longest prefix of {@code s} whose UTF-8 encoding fits in {@link #MAX_TEXT_BYTES}, never splitting
+     * a surrogate pair. Encoding widths match {@link String#getBytes} with UTF-8:
+     * <pre>
+     *   c &lt; 0x80 -&gt; 1;  c &lt; 0x800 -&gt; 2;  surrogate pair -&gt; 4;  lone surrogate -&gt; 1 ('?');  otherwise -&gt; 3
+     * </pre>
+     *
+     * @param s text.
+     * @return {@code (chars << 32) | bytes}.
+     */
+    static long utf8Prefix(CharSequence s) {
+        final int n = s.length();
+        int bytes = 0, i = 0;
+        while (i < n) {
+            final char c = s.charAt(i);
+            int w = 1, step = 1;
+            if (c >= 0x80) {
+                if (c < 0x800) w = 2;
+                else if (Character.isHighSurrogate(c) && i + 1 < n && Character.isLowSurrogate(s.charAt(i + 1))) {
+                    w = 4;
+                    step = 2;
+                } else if (!Character.isSurrogate(c)) w = 3;
+            }
+            if (bytes + w > MAX_TEXT_BYTES) break;
+            bytes += w;
+            i += step;
+        }
+        return ((long) i << 32) | bytes;
+    }
+
+    /**
+     * Encodes {@code s[0, chars)} as UTF-8 into consecutive ring longs starting at {@code at}, 8 bytes per long in
+     * little-endian order (so the worker can copy longs straight into the LE send buffer).
+     *
+     * @param ring  thread ring.
+     * @param m     ring index mask.
+     * @param at    absolute index of the first data long.
+     * @param s     text.
+     * @param chars number of chars to encode, from {@link #utf8Prefix}.
+     */
+    static void writeUtf8(long[] ring, int m, long at, CharSequence s, int chars) {
+        long acc = 0;
+        int sh = 0;
+        long idx = at;
+        for (int i = 0; i < chars; i++) {
+            final char c = s.charAt(i);
+            int enc, w;
+            if (c < 0x80) {
+                enc = c;
+                w = 1;
+            } else if (c < 0x800) {
+                enc = (0xC0 | (c >>> 6)) | ((0x80 | (c & 0x3F)) << 8);
+                w = 2;
+            } else if (Character.isHighSurrogate(c) && i + 1 < chars && Character.isLowSurrogate(s.charAt(i + 1))) {
+                final int cp = Character.toCodePoint(c, s.charAt(++i));
+                enc = (0xF0 | (cp >>> 18)) | ((0x80 | ((cp >>> 12) & 0x3F)) << 8)
+                        | ((0x80 | ((cp >>> 6) & 0x3F)) << 16) | ((0x80 | (cp & 0x3F)) << 24);
+                w = 4;
+            } else if (Character.isSurrogate(c)) {
+                enc = '?';
+                w = 1;
+            } else {
+                enc = (0xE0 | (c >>> 12)) | ((0x80 | ((c >>> 6) & 0x3F)) << 8) | ((0x80 | (c & 0x3F)) << 16);
+                w = 3;
+            }
+            for (int k = 0; k < w; k++) {
+                acc |= (long) ((enc >>> (k << 3)) & 0xFF) << sh;
+                sh += 8;
+                if (sh == 64) {
+                    ring[(int) idx++ & m] = acc;
+                    acc = 0;
+                    sh = 0;
+                }
+            }
+        }
+        if (sh != 0) ring[(int) idx & m] = acc;
     }
 
     // =============================================================================================

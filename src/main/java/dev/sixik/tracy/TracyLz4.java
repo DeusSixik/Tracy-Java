@@ -1,4 +1,4 @@
-package net.sixik.tracy;
+package dev.sixik.tracy;
 
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;

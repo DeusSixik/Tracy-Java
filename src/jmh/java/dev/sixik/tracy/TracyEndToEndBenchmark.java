@@ -1,4 +1,4 @@
-package net.sixik.tracy;
+package dev.sixik.tracy;
 
 import org.openjdk.jmh.annotations.*;
 
